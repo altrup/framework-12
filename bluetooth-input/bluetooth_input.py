@@ -447,11 +447,12 @@ class Bridge:
         self.pad_keys: set[int] = set()
         self.pad_pos = {axis: pad.absinfo(axis).value for axis in (e.ABS_X, e.ABS_Y)}
         self.connected = self.wanted = self.grabbed = self.quitting = False
+        self.host_caps = self.local_caps = False
 
     def set_connected(self, on: bool) -> None:
         self.connected = on
         if not on:
-            self.wanted = self.touch_mode = False
+            self.wanted = self.touch_mode = self.host_caps = False
             print("\nHost disconnected. The keyboard is local.")
             self.sync_grab()
         elif self.confirmed and self.confirmed == Characteristic.host:
@@ -477,6 +478,11 @@ class Bridge:
     def set_touch_mode(self, value: bytes) -> None:
         self.touch_mode = value[:1] == b"\x03"
 
+    def set_leds(self, value: bytes) -> None:
+        self.host_caps = bool(value and value[0] & 2)
+        if self.grabbed:
+            self.dev.set_led(e.LED_CAPSL, self.host_caps)
+
     def sync_grab(self) -> None:
         # A grab while a key is down hides the release from the desktop, and the key repeats there.
         if self.wanted and not self.grabbed and not self.pressed:
@@ -484,9 +490,12 @@ class Bridge:
                 device.grab()
             self.pointer = Pointer(*(self.pad.absinfo(axis).resolution or 12 for axis in self.pad_pos))
             self.grabbed = True
+            self.local_caps = e.LED_CAPSL in self.dev.leds()
+            self.dev.set_led(e.LED_CAPSL, self.host_caps)
             print(f"In use by the host: {MODES[self.mode]}. To stop, press both Ctrl keys.")
             self.away(True)
         elif self.grabbed and not self.wanted:
+            self.dev.set_led(e.LED_CAPSL, self.local_caps)
             for device in self.devices:
                 device.ungrab()
             self.grabbed = False
@@ -648,7 +657,7 @@ def main() -> None:
         ("input", 1, INPUT, [READ, NOTIFY], bytes(8), {"on_notify": bridge.set_connected}),
         ("mouse", 2, INPUT, [READ, NOTIFY], bytes(4), {}),
         ("touch", 3, INPUT, [READ, NOTIFY], bytes(5 * MAX_FINGERS + 4), {}),
-        ("leds", 1, OUTPUT, [READ, WRITE, "write-without-response"], b"\x00", {}),
+        ("leds", 1, OUTPUT, [READ, WRITE, "write-without-response"], b"\x00", {"on_write": bridge.set_leds}),
         ("capabilities", 4, FEATURE, [READ, WRITE], bytes([MAX_FINGERS]), {}),
         ("certification", 5, FEATURE, [READ, WRITE], bytes(256), {}),
         ("mode", 6, FEATURE, [READ, WRITE], b"\x00", {"on_write": bridge.set_touch_mode}),
@@ -771,8 +780,11 @@ def self_test() -> None:
     assert pointer.frame(3.04, 2, 310, 300, False) == [bytes(4)]
     assert pointer.frame(3.06, 0, 310, 300, False) == [], "a click is not also a tap"
     log = []
+    lit = {e.LED_CAPSL}
     def fake(name):
         return SimpleNamespace(grab=lambda: log.append(name), ungrab=lambda: log.append("-" + name),
+                               leds=lambda: list(lit),
+                               set_led=lambda led, on: (lit.add if on else lit.discard)(led),
                                absinfo=lambda axis: SimpleNamespace(value=0, resolution=12))
     accepts = []
     screens = [fake("screen"), fake("pen"), fake("mouse")]
@@ -791,11 +803,20 @@ def self_test() -> None:
     assert bridge.mode == "t"
     assert log == [], "no takeover while a key is down"
     bridge.pressed = set()
+    bridge.set_leds(b"\x00")
+    assert lit, "the light is local until the takeover"
     bridge.sync_grab()
     bridge.sync_grab()
     assert log == ["keys", "pad", "screen", "pen", "mouse", True]
+    assert not lit, "the takeover shows the state of the host"
+    bridge.set_leds(b"\x02")
+    assert lit == {e.LED_CAPSL}
+    bridge.set_leds(b"\x01")
+    assert not lit, "Num Lock is not Caps Lock"
+    bridge.set_leds(b"")
     log.clear()
     bridge.set_connected(False)
+    assert lit, "the local light comes back"
     bridge.sync_grab()
     assert log == ["-keys", "-pad", "-screen", "-pen", "-mouse", False], "input returns before the slower steps"
     bridge.set_connected(True)

@@ -23,7 +23,8 @@ Your user must be in the `input` group. The screen control needs Hyprland. Then:
    - `t`: keyboard, touchpad, pen, and touchscreen
    - `p`: pen and touchscreen only, for a folded laptop. The keys do nothing, except to stop.
 
-   The laptop screen turns off, and the laptop does not suspend.
+   The laptop screen turns off, and the laptop does not suspend. The Caps Lock light follows the other
+   device.
 5. Press both Ctrl keys to stop. This also disconnects the other device.
 
 If the other device paired with an older version of the script and something is missing, forget the
