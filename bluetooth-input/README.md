@@ -12,10 +12,10 @@ On Arch, install the packages:
 sudo pacman -S --needed bluez python-dbus python-gobject python-evdev framework-system
 ```
 
-Your user must be in the `input` group. The screen control needs Hyprland. Then:
+The screen control needs Hyprland. Then:
 
-1. Run `./bluetooth_input.py` in a terminal. It asks for your password, to keep the keyboard on when
-   the laptop is folded and to speed up the Bluetooth link.
+1. Run `./bluetooth_input.py` in a terminal. It asks for your password, to open the input devices, to
+   keep the keyboard on when the laptop is folded, and to speed up the Bluetooth link.
 2. On the other device, open the Bluetooth settings and select the name of this laptop.
 3. The first time, type the 6-digit code from the other device into the terminal.
 4. Choose a mode. Enter alone selects `k`:

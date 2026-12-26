@@ -12,6 +12,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 from types import SimpleNamespace
 
@@ -36,7 +37,7 @@ TAP_MM = 2
 ADAPTER = "/org/bluez/hci0"
 MT_TOOL_PALM = 2  # from linux/input.h; evdev does not export it
 EXIT_CHORD = {e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL}
-SUDO_PROMPT = "Password for %u, to keep the keyboard on when folded and to speed up the Bluetooth link: "
+SUDO_PROMPT = "Password for %u, to read the input devices, keep the keyboard on, and speed up Bluetooth: "
 LINK_INTERVAL = (6, 12)  # min and max time between Bluetooth packets, in 1.25 ms units
 MAX_FINGERS = 4  # the report map for 5 is too long for Bluetooth LE
 SCREEN_FINGERS = 5
@@ -168,11 +169,28 @@ class Pointer:
         return reports
 
 
-def find_device(name: str) -> evdev.InputDevice:
-    for device in map(evdev.InputDevice, evdev.list_devices()):
-        if device.name == name:
-            return device
-    sys.exit(f"Input device not found: {name}")
+def find_devices(names: list[str], root: str = "/sys/class/input") -> list[str]:
+    paths = {}
+    for event in glob.glob(f"{root}/event*"):
+        with open(f"{event}/device/name") as file:
+            paths[file.read().rstrip("\n")] = f"/dev/input/{os.path.basename(event)}"
+    for name in names:
+        if name not in paths:
+            sys.exit(f"Input device not found: {name}")
+    return [paths[name] for name in names]
+
+
+def open_devices(names: list[str]) -> list[evdev.InputDevice]:
+    """Gives this user access only while the devices open; an open device stays usable."""
+    paths, user = find_devices(names), f"u:{os.getuid()}"
+    setfacl = ["sudo", "-p", SUDO_PROMPT, "setfacl"]
+    if subprocess.run([*setfacl, "-m", f"{user}:rw", *paths]).returncode:
+        sys.exit("Cannot open the input devices without sudo.")
+    try:
+        return [evdev.InputDevice(path) for path in paths]
+    finally:
+        if subprocess.run([*setfacl, "-x", user, *paths]).returncode:
+            print("Warning: your user can still read the input devices. Restart the laptop to undo this.")
 
 
 def uuid16(short: str) -> str:
@@ -616,8 +634,8 @@ def main() -> None:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit("bluetooth_input is already running.")
-    dev, pad = find_device(KEYBOARD), find_device(TOUCHPAD)
-    screens = [find_device(TOUCHSCREEN + suffix) for suffix in ("", " Stylus", " Mouse")]
+    dev, pad, *screens = open_devices(
+        [KEYBOARD, TOUCHPAD, *(TOUCHSCREEN + suffix for suffix in ("", " Stylus", " Mouse"))])
 
     # The EC turns the keyboard off in tablet mode unless it is held in laptop mode.
     tablet_mode = ["sudo", "-p", SUDO_PROMPT, "framework_tool", "--tablet-mode"]
@@ -757,6 +775,18 @@ def main() -> None:
 
 
 def self_test() -> None:
+    with tempfile.TemporaryDirectory() as root:
+        for event, name in (("event3", "Pen Stylus"), ("event12", "Pen")):
+            os.makedirs(f"{root}/{event}/device")
+            with open(f"{root}/{event}/device/name", "w") as file:
+                file.write(name + "\n")
+        assert find_devices(["Pen", "Pen Stylus"], root) == ["/dev/input/event12", "/dev/input/event3"]
+        try:
+            find_devices(["Pen", "Mouse"], root)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("a missing device stops the script")
     assert report(set()) == bytes(8)
     assert report({e.KEY_LEFTSHIFT, e.KEY_A}) == bytes([0x02, 0, 0x04, 0, 0, 0, 0, 0])
     assert report({e.KEY_RIGHTMETA})[0] == 0x80
