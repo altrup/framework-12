@@ -15,6 +15,7 @@ import sys
 import tempfile
 import termios
 from types import SimpleNamespace
+from unittest import mock
 
 import dbus
 import dbus.lowlevel
@@ -183,14 +184,19 @@ def find_devices(names: list[str], root: str = "/sys/class/input") -> list[str]:
 def open_devices(names: list[str]) -> list[evdev.InputDevice]:
     """Gives this user access only while the devices open; an open device stays usable."""
     paths, user = find_devices(names), f"u:{os.getuid()}"
-    setfacl = ["sudo", "-p", SUDO_PROMPT, "setfacl"]
-    if subprocess.run([*setfacl, "-m", f"{user}:rw", *paths]).returncode:
+    if subprocess.run(["sudo", "-p", SUDO_PROMPT, "-v"]).returncode:
         sys.exit("Cannot open the input devices without sudo.")
+    setfacl = ["sudo", "-p", SUDO_PROMPT, "setfacl"]
+    # A signal between the grant and the revoke would leave the access in place.
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
     try:
+        if subprocess.run([*setfacl, "-m", f"{user}:rw", *paths]).returncode:
+            sys.exit("Cannot get access to the input devices.")
         return [evdev.InputDevice(path) for path in paths]
     finally:
         if subprocess.run([*setfacl, "-x", user, *paths]).returncode:
             print("Warning: your user can still read the input devices. Restart the laptop to undo this.")
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def uuid16(short: str) -> str:
@@ -787,6 +793,16 @@ def self_test() -> None:
             pass
         else:
             raise AssertionError("a missing device stops the script")
+    calls = []
+    def fake_run(command, **_):
+        calls.append(command)
+        return SimpleNamespace(returncode=int("-m" in command))
+    with mock.patch("subprocess.run", fake_run), mock.patch(f"{__name__}.find_devices", lambda names: ["/dev/null"]):
+        try:
+            open_devices(["Pen"])
+        except SystemExit:
+            pass
+    assert "-x" in calls[-1], "a failed grant is still revoked"
     assert report(set()) == bytes(8)
     assert report({e.KEY_LEFTSHIFT, e.KEY_A}) == bytes([0x02, 0, 0x04, 0, 0, 0, 0, 0])
     assert report({e.KEY_RIGHTMETA})[0] == 0x80
