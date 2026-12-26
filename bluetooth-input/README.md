@@ -18,7 +18,12 @@ Your user must be in the `input` group. The screen control needs Hyprland. Then:
    the laptop is folded and to speed up the Bluetooth link.
 2. On the other device, open the Bluetooth settings and select the name of this laptop.
 3. The first time, type the 6-digit code from the other device into the terminal.
-4. Press Enter to start. Type `t` first to also send the pen and the touchscreen. The laptop screen turns off, and the laptop does not suspend.
+4. Choose a mode. Enter alone selects `k`:
+   - `k`: keyboard and touchpad
+   - `t`: keyboard, touchpad, pen, and touchscreen
+   - `p`: pen and touchscreen only, for a folded laptop. The keys do nothing, except to stop.
+
+   The laptop screen turns off, and the laptop does not suspend.
 5. Press both Ctrl keys to stop. This also disconnects the other device.
 
 If the other device paired with an older version of the script and something is missing, forget the

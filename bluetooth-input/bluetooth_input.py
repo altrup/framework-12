@@ -41,6 +41,11 @@ SUDO_PROMPT = "Password for %u, to keep the keyboard on when folded and to speed
 LINK_INTERVAL = (6, 12)  # min and max time between Bluetooth packets, in 1.25 ms units
 MAX_FINGERS = 4  # the report map for 5 is too long for Bluetooth LE
 SCREEN_FINGERS = 5
+MODES = {
+    "k": "keyboard and touchpad",
+    "t": "keyboard, touchpad, pen, and touchscreen",
+    "p": "pen and touchscreen only",
+}
 
 MODIFIERS = [e.KEY_LEFTCTRL, e.KEY_LEFTSHIFT, e.KEY_LEFTALT, e.KEY_LEFTMETA,
              e.KEY_RIGHTCTRL, e.KEY_RIGHTSHIFT, e.KEY_RIGHTALT, e.KEY_RIGHTMETA]
@@ -443,7 +448,7 @@ class Bridge:
         self.touchscreen, self.pen = Touchscreen(self.screen.absinfo(e.ABS_MT_SLOT).value), Pen()
         self.finger_input = self.pen_input = None
         self.pen_next, self.pen_flags, self.pen_time, self.pen_timer = None, 0, 0.0, False
-        self.tablet = False
+        self.mode = "k"
         self.input = self.mouse = self.touch = self.pointer = None
         self.touchpad = Touchpad(pad.absinfo(e.ABS_MT_SLOT).value)
         self.touch_mode = False
@@ -468,7 +473,10 @@ class Bridge:
         if self.connected and host != Characteristic.host:
             self.set_connected(True)
         elif self.connected:
-            self.confirmed, self.tablet = host, answer.strip().lower() == "t"
+            mode = answer.strip().lower() or "k"
+            if mode not in MODES:
+                return self.confirm(lambda answer: self.accept(host, answer))
+            self.confirmed, self.mode = host, mode
             self.start()
 
     def start(self) -> None:
@@ -485,8 +493,7 @@ class Bridge:
                 device.grab()
             self.pointer = Pointer(*(self.pad.absinfo(axis).resolution or 12 for axis in self.pad_pos))
             self.grabbed = True
-            print(f"The keyboard{', the touchpad, the touchscreen, and the pen' if self.tablet else ' and the touchpad'}"
-                  " go to the host. Exit: both Ctrl keys.")
+            print(f"In use by the host: {MODES[self.mode]}. To stop, press both Ctrl keys.")
             self.away(True)
         elif self.grabbed and not self.wanted:
             for device in self.devices:
@@ -502,9 +509,10 @@ class Bridge:
             if self.quitting or not self.grabbed:
                 continue
             self.quitting = EXIT_CHORD <= self.pressed
-            self.input.notify(report(set() if self.quitting else self.pressed))
-            if self.quitting:
-                self.mouse.notify(bytes(4))
+            if self.mode != "p":
+                self.input.notify(report(set() if self.quitting else self.pressed))
+                if self.quitting:
+                    self.mouse.notify(bytes(4))
         if self.quitting and not self.pressed:
             self.loop.quit()
         self.sync_grab()
@@ -520,7 +528,7 @@ class Bridge:
                 self.touchpad.event(event.code, event.value)
             elif event.type == e.EV_SYN:
                 touch_report = self.touchpad.frame(event.timestamp(), e.BTN_LEFT in self.pad_keys)
-                if not self.grabbed or self.quitting:
+                if not self.grabbed or self.quitting or self.mode == "p":
                     continue
                 if self.touch_mode:
                     if touch_report:
@@ -535,7 +543,7 @@ class Bridge:
 
     @property
     def tablet_active(self) -> bool:
-        return self.tablet and self.grabbed and not self.quitting
+        return self.mode != "k" and self.grabbed and not self.quitting
 
     def send_fingers(self, now: float) -> None:
         finger_report = self.touchscreen.frame(now, self.pen.near)
@@ -642,8 +650,8 @@ def main() -> None:
                 "org.bluez.Device1", "Alias", dbus_interface=PROPS)
         except (dbus.DBusException, TypeError):
             name = "A host"
-        terminal.ask("confirm", f"\n{name} is connected. Both Ctrl keys give the keyboard back to this laptop.\n"
-                                "Press Enter to start, or t and Enter to also use the pen and the touchscreen: ", accept)
+        choices = "".join(f"  {key}  {text}\n" for key, text in MODES.items())
+        terminal.ask("confirm", f"\n{name} is connected. To stop, press both Ctrl keys.\n\n{choices}\nMode [K/t/p]: ", accept)
 
     bridge = Bridge(dev, pad, screens, loop, Away(bus), confirm)
     errors: list[str] = []
@@ -790,8 +798,10 @@ def self_test() -> None:
     assert not bridge.wanted, "a late confirmation does nothing"
     bridge.set_connected(True)
     bridge.pressed = {e.KEY_ENTER}
-    accepts.pop()("t\n")
-    assert bridge.tablet
+    accepts.pop()("x\n")
+    assert not bridge.wanted and len(accepts) == 1, "an unknown answer asks again"
+    accepts.pop()("T\n")
+    assert bridge.mode == "t"
     assert log == [], "no takeover while a key is down"
     bridge.pressed = set()
     bridge.sync_grab()
@@ -802,7 +812,7 @@ def self_test() -> None:
     bridge.sync_grab()
     assert log == ["-keys", "-pad", "-screen", "-pen", "-mouse", False], "input returns before the slower steps"
     bridge.set_connected(True)
-    assert bridge.wanted and bridge.tablet and not accepts, "the same host can come back without a confirmation"
+    assert bridge.wanted and bridge.mode == "t" and not accepts, "the same host can come back without a confirmation"
     bridge.set_connected(False)
     Characteristic.host = "/b"
     bridge.set_connected(True)
@@ -829,7 +839,31 @@ def self_test() -> None:
     accepts.pop()("\n")
     assert not bridge.wanted and len(accepts) == 1, "the answer was for the host that was named"
     accepts.pop()("\n")
-    assert bridge.wanted and not bridge.tablet and bridge.confirmed == "/c"
+    assert bridge.wanted and bridge.mode == "k" and bridge.confirmed == "/c"
+
+    for mode in "ktp":
+        sent, stops = [], []
+        def key_events(*events):
+            return lambda: [SimpleNamespace(type=kind, code=code, value=value, timestamp=lambda: 1.0)
+                            for kind, code, value in events]
+        bridge.mode, bridge.quitting, bridge.touch_mode, bridge.pressed = mode, False, True, set()
+        bridge.loop = SimpleNamespace(quit=lambda: stops.append(True))
+        for name in ("input", "mouse", "touch", "finger_input", "pen_input"):
+            setattr(bridge, name, SimpleNamespace(notify=lambda value, name=name: sent.append(name)))
+        bridge.dev.read = key_events((e.EV_KEY, e.KEY_A, 1), (e.EV_KEY, e.KEY_A, 0))
+        bridge.on_keys()
+        bridge.pad.read = key_events((e.EV_KEY, e.BTN_LEFT, mode != "t"), (e.EV_SYN, 0, 0))
+        bridge.on_touch()
+        bridge.screen.read = key_events((e.EV_ABS, e.ABS_MT_TRACKING_ID, 1), (e.EV_SYN, 0, 0))
+        bridge.on_screen()
+        bridge.screen.read = key_events((e.EV_ABS, e.ABS_MT_TRACKING_ID, -1), (e.EV_SYN, 0, 0))
+        bridge.on_screen()
+        assert ("input" in sent, "touch" in sent, "finger_input" in sent) == (
+            mode != "p", mode != "p", mode != "k"), (mode, sent)
+        bridge.dev.read = key_events(*((e.EV_KEY, code, value) for value in (1, 0) for code in EXIT_CHORD))
+        bridge.on_keys()
+        assert stops, f"both Ctrl keys stop mode {mode}"
+        assert mode != "p" or not {"input", "mouse", "touch"} & set(sent)
 
     assert len(TABLET_MAP) <= 512
     screen = Touchscreen(0)
