@@ -35,7 +35,8 @@ laptop there and pair again.
 - Up to 5 fingers go to the other device as real touches, so its own touch gestures apply.
 - The whole laptop screen maps to the whole screen of the other device. If the shapes differ, drawings
   look stretched. With more than one monitor, choose the monitor for the pen on the other device.
-- Palms are left out, and so are all fingers while the pen is near and for half a second after.
+- Touches that the laptop marks as palms are left out. The [palm filter](../palm-filter/README.md)
+  makes it mark more of them.
 
 ## Settings
 

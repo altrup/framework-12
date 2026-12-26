@@ -31,7 +31,6 @@ POINTER_SPEED = 20  # mouse counts per mm of finger travel
 SCROLL_MM = 5  # finger travel per wheel step
 NATURAL_SCROLL = True  # set to False if the host also reverses the wheel
 TAP_SECONDS = 0.2
-PEN_GRACE = 0.5  # seconds to ignore fingers after the pen leaves
 PEN_INTERVAL = 0.0075  # the pen reports faster than Bluetooth can send
 TAP_MM = 2
 ADAPTER = "/org/bluez/hci0"
@@ -358,22 +357,18 @@ class Touchpad(Contacts):
 
 
 class Touchscreen(Contacts):
-    """Makes touchscreen reports without palms and without fingers near the pen."""
+    """Makes touchscreen reports without palms."""
 
     def __init__(self, slot: int):
         super().__init__(slot)
         self.shown: set[int] = set()
-        self.ignored: set[int] = set()
-        self.pen_time = -PEN_GRACE
+        self.palms: set[int] = set()
 
-    def frame(self, now: float, pen_near: bool) -> bytes | None:
-        if pen_near:
-            self.pen_time = now
-        pen_used = pen_near or now - self.pen_time < PEN_GRACE
-        self.ignored = {slot for slot in self.down if pen_used or slot in self.ignored
-                        or self.axes[slot][e.ABS_MT_TOOL_TYPE] == MT_TOOL_PALM}
-        gone = self.shown - self.down | self.shown & self.ignored
-        fresh = sorted(self.down - self.ignored - self.shown)[:SCREEN_FINGERS - len(self.shown)]
+    def frame(self, now: float) -> bytes | None:
+        self.palms = {slot for slot in self.down
+                      if slot in self.palms or self.axes[slot][e.ABS_MT_TOOL_TYPE] == MT_TOOL_PALM}
+        gone = self.shown - self.down | self.shown & self.palms
+        fresh = sorted(self.down - self.palms - self.shown)[:SCREEN_FINGERS - len(self.shown)]
         self.shown = self.shown - gone | set(fresh)
         self.lifted.clear()
         slots = sorted(gone | self.shown)
@@ -392,10 +387,6 @@ class Pen:
         self.keys: set[int] = set()
         self.axes = {axis: 0 for axis in (e.ABS_X, e.ABS_Y, e.ABS_PRESSURE, e.ABS_TILT_X, e.ABS_TILT_Y)}
 
-    @property
-    def near(self) -> bool:
-        return e.BTN_TOOL_PEN in self.keys or e.BTN_TOOL_RUBBER in self.keys
-
     def event(self, kind: int, code: int, value: int) -> None:
         if kind == e.EV_KEY:
             (self.keys.add if value else self.keys.discard)(code)
@@ -405,7 +396,7 @@ class Pen:
     def report(self) -> bytes:
         rubber, touching = e.BTN_TOOL_RUBBER in self.keys, e.BTN_TOUCH in self.keys
         flags = ((touching and not rubber), e.BTN_STYLUS in self.keys, (touching and rubber),
-                 rubber, self.near, e.BTN_STYLUS2 in self.keys)
+                 rubber, rubber or e.BTN_TOOL_PEN in self.keys, e.BTN_STYLUS2 in self.keys)
         return struct.pack("<BHHHhh", sum(on << i for i, on in enumerate(flags)), *self.axes.values())
 
 
@@ -545,24 +536,20 @@ class Bridge:
     def tablet_active(self) -> bool:
         return self.mode != "k" and self.grabbed and not self.quitting
 
-    def send_fingers(self, now: float) -> None:
-        finger_report = self.touchscreen.frame(now, self.pen.near)
-        if finger_report and self.tablet_active:
-            self.finger_input.notify(finger_report)
-
     def on_screen(self, *_) -> bool:
         for event in self.screen.read():
             if event.type == e.EV_ABS:
                 self.touchscreen.event(event.code, event.value)
             elif event.type == e.EV_SYN:
-                self.send_fingers(event.timestamp())
+                finger_report = self.touchscreen.frame(event.timestamp())
+                if finger_report and self.tablet_active:
+                    self.finger_input.notify(finger_report)
         return True
 
     def on_pen(self, *_) -> bool:
         for event in self.stylus.read():
             self.pen.event(event.type, event.code, event.value)
             if event.type == e.EV_SYN:
-                self.send_fingers(event.timestamp())
                 self.queue_pen(event.timestamp())
         return True
 
@@ -872,25 +859,22 @@ def self_test() -> None:
             screen.event(code, value)
     start, lift = (e.ABS_MT_TRACKING_ID, 1), (e.ABS_MT_TRACKING_ID, -1)
     finger(2, start, (e.ABS_MT_POSITION_X, 258), (e.ABS_MT_POSITION_Y, 3))
-    first = screen.frame(10.0, False)
+    first = screen.frame(10.0)
     assert first[:5] == bytes([1 | 2 << 1, 2, 1, 3, 0]) and first[-1] == 1 and len(first) == 5 * SCREEN_FINGERS + 3
     finger(0, start, (e.ABS_MT_TOOL_TYPE, MT_TOOL_PALM))
-    assert screen.frame(10.1, False)[-1] == 1, "a palm is not sent"
-    gone = screen.frame(10.2, True)
-    assert (gone[0], gone[-1]) == (2 << 1, 1), "the pen lifts the finger"
-    assert screen.frame(10.3, True) is None
-    assert screen.frame(11.0, False) is None, "a finger from before stays ignored"
+    assert screen.frame(10.1)[-1] == 1, "a palm is not sent"
+    finger(2, (e.ABS_MT_TOOL_TYPE, MT_TOOL_PALM))
+    gone = screen.frame(10.2)
+    assert (gone[0], gone[-1]) == (2 << 1, 1), "a finger that becomes a palm is lifted"
+    finger(2, (e.ABS_MT_TOOL_TYPE, 0))
+    assert screen.frame(10.3) is None, "a palm stays a palm until it lifts"
     finger(2, lift)
-    screen.frame(11.1, True)
+    screen.frame(10.4)
     finger(2, start)
-    assert screen.frame(11.2, False) is None, "ignored just after the pen leaves"
-    finger(2, lift)
-    screen.frame(11.3, False)
-    finger(2, start)
-    assert screen.frame(11.1 + PEN_GRACE + 0.1, False)[0] == 1 | 2 << 1
+    assert screen.frame(10.5)[0] == 1 | 2 << 1
     for slot in range(3, 10):
         finger(slot, start)
-    assert screen.frame(20.0, False)[-1] == SCREEN_FINGERS, "extra fingers are left out"
+    assert screen.frame(20.0)[-1] == SCREEN_FINGERS, "extra fingers are left out"
 
     pen = Pen()
     def draw(*events):
@@ -901,9 +885,7 @@ def self_test() -> None:
         bytes([0x10, 2, 1, 3, 0]) + bytes(6)), "hover"
     assert draw((e.EV_KEY, e.BTN_TOUCH, 1), (e.EV_ABS, e.ABS_PRESSURE, 4095), (e.EV_ABS, e.ABS_TILT_X, -2),
                 (e.EV_KEY, e.BTN_STYLUS, 1)) == bytes([0x13, 2, 1, 3, 0, 0xFF, 0x0F, 0xFE, 0xFF, 0, 0])
-    assert pen.near
     assert draw((e.EV_KEY, e.BTN_TOOL_PEN, 0), (e.EV_KEY, e.BTN_STYLUS, 0), (e.EV_KEY, e.BTN_TOUCH, 0))[0] == 0
-    assert not pen.near
     assert draw((e.EV_KEY, e.BTN_TOOL_RUBBER, 1))[0] == 0x18, "eraser hovers"
     assert draw((e.EV_KEY, e.BTN_TOUCH, 1))[0] == 0x1C, "eraser touches"
     print("self-test passed")
