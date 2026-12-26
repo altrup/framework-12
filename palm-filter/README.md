@@ -36,12 +36,12 @@ The filter does not go below 1200, so that fingertips always work.
 
 ## Calibrate
 
-`calibrate.py` measures your touches and suggests a limit. Your user must be in the `input` group.
+`calibrate.py` measures your touches and suggests a limit. It needs `sudo` to read the touchscreen.
 Remove the filter first, because it hides large touches:
 
 ```
 ./palm-filter.sh remove
-./calibrate.py
+sudo ./calibrate.py
 ./palm-filter.sh install
 ```
 
