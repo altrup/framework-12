@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn this laptop into a Bluetooth LE keyboard and touchpad.
+"""Turn this laptop into a Bluetooth LE keyboard, touchpad, touchscreen, and pen tablet.
 
 Run it in a terminal. When a host connects, press Enter to forward the keyboard and the touchpad.
 Until you exit, the laptop screen is off, the touchscreen is blocked, and the laptop does not suspend.
@@ -24,12 +24,14 @@ from gi.repository import GLib, GLibUnix
 
 KEYBOARD = "AT Translated Set 2 keyboard"
 TOUCHPAD = "PIXA3854:00 093A:0239 Touchpad"
-TOUCHSCREEN = "ILIT2901:00 222A:5539"  # also the prefix of its stylus and mouse devices
+TOUCHSCREEN = "ILIT2901:00 222A:5539"
 PANEL = "eDP-1"
 POINTER_SPEED = 20  # mouse counts per mm of finger travel
 SCROLL_MM = 5  # finger travel per wheel step
 NATURAL_SCROLL = True  # set to False if the host also reverses the wheel
 TAP_SECONDS = 0.2
+PEN_GRACE = 0.5  # seconds to ignore fingers after the pen leaves
+PEN_INTERVAL = 0.0075  # the pen reports faster than Bluetooth can send
 TAP_MM = 2
 ADAPTER = "/org/bluez/hci0"
 MT_TOOL_PALM = 2  # from linux/input.h; evdev does not export it
@@ -37,6 +39,7 @@ EXIT_CHORD = {e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL}
 SUDO_PROMPT = "Password for %u, to keep the keyboard on when folded and to speed up the Bluetooth link: "
 LINK_INTERVAL = (6, 12)  # min and max time between Bluetooth packets, in 1.25 ms units
 MAX_FINGERS = 4  # the report map for 5 is too long for Bluetooth LE
+SCREEN_FINGERS = 5
 
 MODIFIERS = [e.KEY_LEFTCTRL, e.KEY_LEFTSHIFT, e.KEY_LEFTALT, e.KEY_LEFTMETA,
              e.KEY_RIGHTCTRL, e.KEY_RIGHTSHIFT, e.KEY_RIGHTALT, e.KEY_RIGHTMETA]
@@ -79,6 +82,22 @@ REPORT_MAP = bytes.fromhex(
     "0600ff850509c526ff007508960001b102 c0"
     "050d090ea1018506 0922a1020952250a75089501b102c0"
     "0922a100850709570958250175019502b1029506b103c0 c0"
+)
+
+# Report IDs 1 to 3, touchscreen: fingers, then capabilities and certification. Report ID 4, pen.
+# The ranges are those of the real screen: 16384 x 9600 units, 262.7 x 164.2 mm.
+TABLET_MAP = bytes.fromhex(
+    "050d0904a1018501 550e65113500"
+    + "050d0922a102 094215002501750195018102 0951257f75078102"
+      "05017510093026004046430a8102 093126802546 6a068102 c0" * SCREEN_FINGERS
+    + "050d4500550c66011027ffff0000751009568102 55006500 0954257f75088102"
+    "850209552505b102"
+    "0600ff850309c526ff007508960001b102 c0"
+    "050d0902a10185040920a100"
+    "094209440945093c0932095a 15002501750195068102 95028103"
+    "050175109501550e65113500 093026004046430a8102 0931268025466a068102"
+    "050d450055006500 093026ff0f8102"
+    "093d550e651436d8dc46282316d8dc2628238102 093e8102 c0 c0"
 )
 
 PROPS = "org.freedesktop.DBus.Properties"
@@ -289,15 +308,14 @@ class Agent(dbus.service.Object):
         pass
 
 
-class Touchpad:
-    """Turns multitouch events into precision-touchpad reports."""
+class Contacts:
+    """Keeps the state of each finger from multitouch events."""
 
     def __init__(self, slot: int):
         self.slot = slot
-        self.axes = [{e.ABS_MT_POSITION_X: 0, e.ABS_MT_POSITION_Y: 0, e.ABS_MT_TOOL_TYPE: 0} for _ in range(5)]
+        self.axes = [{e.ABS_MT_POSITION_X: 0, e.ABS_MT_POSITION_Y: 0, e.ABS_MT_TOOL_TYPE: 0} for _ in range(10)]
         self.down: set[int] = set()
         self.lifted: set[int] = set()
-        self.click = False
 
     def event(self, code: int, value: int) -> None:
         if code == e.ABS_MT_SLOT:
@@ -307,6 +325,12 @@ class Touchpad:
             (self.lifted.discard if value >= 0 else self.lifted.add)(self.slot)
         elif code in self.axes[self.slot]:
             self.axes[self.slot][code] = value
+
+
+class Touchpad(Contacts):
+    """Makes precision-touchpad reports."""
+
+    click = False
 
     def frame(self, now: float, click: bool) -> bytes | None:
         slots = sorted(self.down | self.lifted)[:MAX_FINGERS]
@@ -321,6 +345,58 @@ class Touchpad:
         self.lifted.clear()
         return fingers.ljust(5 * MAX_FINGERS, b"\0") + struct.pack(
             "<HBB", round(now * 10000) & 0xFFFF, len(slots), click)
+
+
+class Touchscreen(Contacts):
+    """Makes touchscreen reports without palms and without fingers near the pen."""
+
+    def __init__(self, slot: int):
+        super().__init__(slot)
+        self.shown: set[int] = set()
+        self.ignored: set[int] = set()
+        self.pen_time = -PEN_GRACE
+
+    def frame(self, now: float, pen_near: bool) -> bytes | None:
+        if pen_near:
+            self.pen_time = now
+        pen_used = pen_near or now - self.pen_time < PEN_GRACE
+        self.ignored = {slot for slot in self.down if pen_used or slot in self.ignored
+                        or self.axes[slot][e.ABS_MT_TOOL_TYPE] == MT_TOOL_PALM}
+        gone = self.shown - self.down | self.shown & self.ignored
+        fresh = sorted(self.down - self.ignored - self.shown)[:SCREEN_FINGERS - len(self.shown)]
+        self.shown = self.shown - gone | set(fresh)
+        self.lifted.clear()
+        slots = sorted(gone | self.shown)
+        if not slots:
+            return None
+        fingers = b"".join(struct.pack("<BHH", (slot in self.shown) | slot << 1,
+                                       self.axes[slot][e.ABS_MT_POSITION_X], self.axes[slot][e.ABS_MT_POSITION_Y])
+                           for slot in slots)
+        return fingers.ljust(5 * SCREEN_FINGERS, b"\0") + struct.pack("<HB", round(now * 10000) & 0xFFFF, len(slots))
+
+
+class Pen:
+    """Makes pen reports: buttons, position, pressure, and tilt."""
+
+    def __init__(self):
+        self.keys: set[int] = set()
+        self.axes = {axis: 0 for axis in (e.ABS_X, e.ABS_Y, e.ABS_PRESSURE, e.ABS_TILT_X, e.ABS_TILT_Y)}
+
+    @property
+    def near(self) -> bool:
+        return e.BTN_TOOL_PEN in self.keys or e.BTN_TOOL_RUBBER in self.keys
+
+    def event(self, kind: int, code: int, value: int) -> None:
+        if kind == e.EV_KEY:
+            (self.keys.add if value else self.keys.discard)(code)
+        elif kind == e.EV_ABS and code in self.axes:
+            self.axes[code] = value
+
+    def report(self) -> bytes:
+        rubber, touching = e.BTN_TOOL_RUBBER in self.keys, e.BTN_TOUCH in self.keys
+        flags = ((touching and not rubber), e.BTN_STYLUS in self.keys, (touching and rubber),
+                 rubber, self.near, e.BTN_STYLUS2 in self.keys)
+        return struct.pack("<BHHHhh", sum(on << i for i, on in enumerate(flags)), *self.axes.values())
 
 
 class Away:
@@ -352,12 +428,17 @@ class Away:
 
 
 class Bridge:
-    """Forwards the local keyboard and touchpad to a host that the user confirmed."""
+    """Forwards the local input devices to a host that the user confirmed."""
 
-    def __init__(self, dev, pad, blocked, loop, away, confirm):
+    def __init__(self, dev, pad, screens, loop, away, confirm):
         self.dev, self.pad, self.loop, self.away, self.confirm = dev, pad, loop, away, confirm
         self.confirmed = None
-        self.devices = [dev, pad, *blocked]
+        self.devices = [dev, pad, *screens]
+        self.screen, self.stylus, _ = screens
+        self.touchscreen, self.pen = Touchscreen(self.screen.absinfo(e.ABS_MT_SLOT).value), Pen()
+        self.finger_input = self.pen_input = None
+        self.pen_next, self.pen_flags, self.pen_time, self.pen_timer = None, 0, 0.0, False
+        self.tablet = False
         self.input = self.mouse = self.touch = self.pointer = None
         self.touchpad = Touchpad(pad.absinfo(e.ABS_MT_SLOT).value)
         self.touch_mode = False
@@ -373,14 +454,18 @@ class Bridge:
             print("\nHost disconnected. The keyboard is local.")
             self.sync_grab()
         elif self.confirmed and self.confirmed == Characteristic.host:
-            self.accept()
+            self.start()
         else:
             self.confirm(self.accept)
 
-    def accept(self) -> None:
+    def accept(self, answer: str) -> None:
         if self.connected:
-            self.confirmed, self.wanted = Characteristic.host, True
-            self.sync_grab()
+            self.confirmed, self.tablet = Characteristic.host, answer.strip().lower() == "t"
+            self.start()
+
+    def start(self) -> None:
+        self.wanted = True
+        self.sync_grab()
 
     def set_touch_mode(self, value: bytes) -> None:
         self.touch_mode = value[:1] == b"\x03"
@@ -392,7 +477,8 @@ class Bridge:
                 device.grab()
             self.pointer = Pointer(*(self.pad.absinfo(axis).resolution or 12 for axis in self.pad_pos))
             self.grabbed = True
-            print("The keyboard and the touchpad go to the host. Exit: both Ctrl keys.")
+            print(f"The keyboard{', the touchpad, the touchscreen, and the pen' if self.tablet else ' and the touchpad'}"
+                  " go to the host. Exit: both Ctrl keys.")
             self.away(True)
         elif self.grabbed and not self.wanted:
             for device in self.devices:
@@ -439,6 +525,65 @@ class Bridge:
                     self.mouse.notify(mouse_report)
         return True
 
+    @property
+    def tablet_active(self) -> bool:
+        return self.tablet and self.grabbed and not self.quitting
+
+    def send_fingers(self, now: float) -> None:
+        finger_report = self.touchscreen.frame(now, self.pen.near)
+        if finger_report and self.tablet_active:
+            self.finger_input.notify(finger_report)
+
+    def on_screen(self, *_) -> bool:
+        for event in self.screen.read():
+            if event.type == e.EV_ABS:
+                self.touchscreen.event(event.code, event.value)
+            elif event.type == e.EV_SYN:
+                self.send_fingers(event.timestamp())
+        return True
+
+    def on_pen(self, *_) -> bool:
+        for event in self.stylus.read():
+            self.pen.event(event.type, event.code, event.value)
+            if event.type == e.EV_SYN:
+                self.send_fingers(event.timestamp())
+                self.queue_pen(event.timestamp())
+        return True
+
+    def queue_pen(self, now: float) -> None:
+        self.pen_next = self.pen.report()
+        if self.pen_next[0] != self.pen_flags or now - self.pen_time >= PEN_INTERVAL:
+            self.pen_flags, self.pen_time = self.pen_next[0], now
+            self.send_pen()
+        elif not self.pen_timer:
+            self.pen_timer = True
+            GLib.timeout_add(round(PEN_INTERVAL * 1000), self.on_pen_timer)
+
+    def on_pen_timer(self) -> bool:
+        self.pen_timer = False
+        self.send_pen()
+        return False
+
+    def send_pen(self) -> None:
+        if self.pen_next and self.tablet_active:
+            self.pen_input.notify(self.pen_next)
+        self.pen_next = None
+
+
+def hid_service(bus, name: str, report_map: bytes, reports) -> tuple[list[Node], dict[str, Characteristic]]:
+    """Takes (name, report ID, type, flags, value, callbacks) for each report."""
+    service = Node(bus, f"{ROOT}/{name}", SERVICE, {"UUID": uuid16("1812"), "Primary": dbus.Boolean(True)})
+    chrcs = {report[0]: Characteristic(bus, service, report[0], "2a4d", report[3], report[4], **report[5])
+             for report in reports}
+    return [
+        service, *chrcs.values(),
+        *(ReportReference(bus, chrcs[report[0]], bytes(report[1:3])) for report in reports),
+        Characteristic(bus, service, "info", "2a4a", [READ], b"\x11\x01\x00\x02"),
+        Characteristic(bus, service, "map", "2a4b", [READ], report_map),
+        Characteristic(bus, service, "control", "2a4c", [WRITE, "write-without-response"]),
+        Characteristic(bus, service, "protocol", "2a4e", [READ, WRITE, "write-without-response"], b"\x01"),
+    ], chrcs
+
 
 def conn_interval(name: str, value: int | None = None) -> int:
     path = f"/sys/kernel/debug/bluetooth/{os.path.basename(ADAPTER)}/conn_{name}_interval"
@@ -460,7 +605,7 @@ def main() -> None:
     except BlockingIOError:
         sys.exit("bluetooth_input is already running.")
     dev, pad = find_device(KEYBOARD), find_device(TOUCHPAD)
-    blocked = [d for d in map(evdev.InputDevice, evdev.list_devices()) if d.name.startswith(TOUCHSCREEN)]
+    screens = [find_device(TOUCHSCREEN + suffix) for suffix in ("", " Stylus", " Mouse")]
 
     # The EC turns the keyboard off in tablet mode unless it is held in laptop mode.
     tablet_mode = ["sudo", "-p", SUDO_PROMPT, "framework_tool", "--tablet-mode"]
@@ -483,43 +628,40 @@ def main() -> None:
 
     def confirm(accept) -> None:
         if not sys.stdin.isatty():
-            return accept()
+            return accept("")
         try:
             name = bus.get_object("org.bluez", Characteristic.host).Get(
                 "org.bluez.Device1", "Alias", dbus_interface=PROPS)
         except (dbus.DBusException, TypeError):
             name = "A host"
         terminal.ask("confirm", f"\n{name} is connected. Both Ctrl keys give the keyboard back to this laptop.\n"
-                                "Press Enter to start: ", lambda line: accept())
+                                "Press Enter to start, or t and Enter to also use the pen and the touchscreen: ", accept)
 
-    bridge = Bridge(dev, pad, blocked, loop, Away(bus), confirm)
+    bridge = Bridge(dev, pad, screens, loop, Away(bus), confirm)
     errors: list[str] = []
 
-    hid = Node(bus, f"{ROOT}/hid", SERVICE, {"UUID": uuid16("1812"), "Primary": dbus.Boolean(True)})
-    bat = Node(bus, f"{ROOT}/bat", SERVICE, {"UUID": uuid16("180f"), "Primary": dbus.Boolean(True)})
-    bridge.input = Characteristic(bus, hid, "input", "2a4d", [READ, NOTIFY], bytes(8), bridge.set_connected)
-    bridge.mouse = Characteristic(bus, hid, "mouse", "2a4d", [READ, NOTIFY], bytes(4))
-    bridge.touch = Characteristic(bus, hid, "touch", "2a4d", [READ, NOTIFY], bytes(5 * MAX_FINGERS + 4))
-    features = [Characteristic(bus, hid, name, "2a4d", [READ, WRITE], value, on_write=on_write)
-                for name, value, on_write in (
-                    ("capabilities", bytes([MAX_FINGERS]), lambda value: None),
-                    ("certification", bytes(256), lambda value: None),
-                    ("mode", b"\x00", bridge.set_touch_mode),
-                    ("switches", b"\x03", lambda value: None))]
-    leds = Characteristic(bus, hid, "leds", "2a4d", [READ, WRITE, "write-without-response"], b"\x00")
-    battery = Characteristic(bus, bat, "level", "2a19", ["read"], battery_level())
-    app = Application(bus, [
-        hid, bat, bridge.input, bridge.mouse, bridge.touch, leds, battery, *features,
-        ReportReference(bus, bridge.input, b"\x01\x01"),
-        ReportReference(bus, bridge.mouse, b"\x02\x01"),
-        ReportReference(bus, bridge.touch, b"\x03\x01"),
-        ReportReference(bus, leds, b"\x01\x02"),
-        *(ReportReference(bus, feature, bytes([4 + i, 3])) for i, feature in enumerate(features)),
-        Characteristic(bus, hid, "info", "2a4a", [READ], b"\x11\x01\x00\x02"),
-        Characteristic(bus, hid, "map", "2a4b", [READ], REPORT_MAP),
-        Characteristic(bus, hid, "control", "2a4c", [WRITE, "write-without-response"]),
-        Characteristic(bus, hid, "protocol", "2a4e", [READ, WRITE, "write-without-response"], b"\x01"),
+    INPUT, OUTPUT, FEATURE = 1, 2, 3
+    keyboard_nodes, keyboard = hid_service(bus, "hid", REPORT_MAP, [
+        ("input", 1, INPUT, [READ, NOTIFY], bytes(8), {"on_notify": bridge.set_connected}),
+        ("mouse", 2, INPUT, [READ, NOTIFY], bytes(4), {}),
+        ("touch", 3, INPUT, [READ, NOTIFY], bytes(5 * MAX_FINGERS + 4), {}),
+        ("leds", 1, OUTPUT, [READ, WRITE, "write-without-response"], b"\x00", {}),
+        ("capabilities", 4, FEATURE, [READ, WRITE], bytes([MAX_FINGERS]), {}),
+        ("certification", 5, FEATURE, [READ, WRITE], bytes(256), {}),
+        ("mode", 6, FEATURE, [READ, WRITE], b"\x00", {"on_write": bridge.set_touch_mode}),
+        ("switches", 7, FEATURE, [READ, WRITE], b"\x03", {}),
     ])
+    tablet_nodes, tablet = hid_service(bus, "tablet", TABLET_MAP, [
+        ("fingers", 1, INPUT, [READ, NOTIFY], bytes(5 * SCREEN_FINGERS + 3), {}),
+        ("capabilities", 2, FEATURE, [READ, WRITE], bytes([SCREEN_FINGERS]), {}),
+        ("certification", 3, FEATURE, [READ, WRITE], bytes(256), {}),
+        ("pen", 4, INPUT, [READ, NOTIFY], bytes(11), {}),
+    ])
+    bridge.input, bridge.mouse, bridge.touch = keyboard["input"], keyboard["mouse"], keyboard["touch"]
+    bridge.finger_input, bridge.pen_input = tablet["fingers"], tablet["pen"]
+    bat = Node(bus, f"{ROOT}/bat", SERVICE, {"UUID": uuid16("180f"), "Primary": dbus.Boolean(True)})
+    battery = Characteristic(bus, bat, "level", "2a19", ["read"], battery_level())
+    app = Application(bus, [*keyboard_nodes, *tablet_nodes, bat, battery])
     bluez = bus.get_object("org.bluez", "/org/bluez")
     adapter = bus.get_object("org.bluez", ADAPTER)
     adapter_props = dbus.Interface(adapter, PROPS)
@@ -567,6 +709,8 @@ def main() -> None:
         GLib.timeout_add_seconds(60, tick)
         GLib.io_add_watch(dev.fd, GLib.IO_IN, bridge.on_keys)
         GLib.io_add_watch(pad.fd, GLib.IO_IN, bridge.on_touch)
+        GLib.io_add_watch(bridge.screen.fd, GLib.IO_IN, bridge.on_screen)
+        GLib.io_add_watch(bridge.stylus.fd, GLib.IO_IN, bridge.on_pen)
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
         print(f'Ready. On the host, open the Bluetooth settings and select "{alias}".')
@@ -628,27 +772,29 @@ def self_test() -> None:
         return SimpleNamespace(grab=lambda: log.append(name), ungrab=lambda: log.append("-" + name),
                                absinfo=lambda axis: SimpleNamespace(value=0, resolution=12))
     accepts = []
-    bridge = Bridge(fake("keys"), fake("pad"), [fake("touch")], None, lambda on: log.append(on), accepts.append)
+    screens = [fake("screen"), fake("pen"), fake("mouse")]
+    bridge = Bridge(fake("keys"), fake("pad"), screens, None, lambda on: log.append(on), accepts.append)
     Characteristic.host = "/a"
     bridge.set_connected(True)
     assert log == [] and len(accepts) == 1, "a new host needs a confirmation"
     bridge.set_connected(False)
-    accepts.pop()()
+    accepts.pop()("")
     assert not bridge.wanted, "a late confirmation does nothing"
     bridge.set_connected(True)
     bridge.pressed = {e.KEY_ENTER}
-    accepts.pop()()
+    accepts.pop()("t\n")
+    assert bridge.tablet
     assert log == [], "no takeover while a key is down"
     bridge.pressed = set()
     bridge.sync_grab()
     bridge.sync_grab()
-    assert log == ["keys", "pad", "touch", True]
+    assert log == ["keys", "pad", "screen", "pen", "mouse", True]
     log.clear()
     bridge.set_connected(False)
     bridge.sync_grab()
-    assert log == ["-keys", "-pad", "-touch", False], "input returns before the slower steps"
+    assert log == ["-keys", "-pad", "-screen", "-pen", "-mouse", False], "input returns before the slower steps"
     bridge.set_connected(True)
-    assert bridge.wanted and not accepts, "the same host can come back without a confirmation"
+    assert bridge.wanted and bridge.tablet and not accepts, "the same host can come back without a confirmation"
     bridge.set_connected(False)
     Characteristic.host = "/b"
     bridge.set_connected(True)
@@ -671,6 +817,50 @@ def self_test() -> None:
     assert pad.frame(0.004, False) is None
     touch((e.ABS_MT_TRACKING_ID, 9))
     assert pad.frame(0.005, False)[:5] == bytes([3, 2, 1, 3, 0]), "the kernel omits an unchanged position"
+    accepts.pop()("\n")
+    assert bridge.wanted and not bridge.tablet
+
+    assert len(TABLET_MAP) <= 512
+    screen = Touchscreen(0)
+    def finger(slot, *events):
+        for code, value in ((e.ABS_MT_SLOT, slot), *events):
+            screen.event(code, value)
+    start, lift = (e.ABS_MT_TRACKING_ID, 1), (e.ABS_MT_TRACKING_ID, -1)
+    finger(2, start, (e.ABS_MT_POSITION_X, 258), (e.ABS_MT_POSITION_Y, 3))
+    first = screen.frame(10.0, False)
+    assert first[:5] == bytes([1 | 2 << 1, 2, 1, 3, 0]) and first[-1] == 1 and len(first) == 5 * SCREEN_FINGERS + 3
+    finger(0, start, (e.ABS_MT_TOOL_TYPE, MT_TOOL_PALM))
+    assert screen.frame(10.1, False)[-1] == 1, "a palm is not sent"
+    gone = screen.frame(10.2, True)
+    assert (gone[0], gone[-1]) == (2 << 1, 1), "the pen lifts the finger"
+    assert screen.frame(10.3, True) is None
+    assert screen.frame(11.0, False) is None, "a finger from before stays ignored"
+    finger(2, lift)
+    screen.frame(11.1, True)
+    finger(2, start)
+    assert screen.frame(11.2, False) is None, "ignored just after the pen leaves"
+    finger(2, lift)
+    screen.frame(11.3, False)
+    finger(2, start)
+    assert screen.frame(11.1 + PEN_GRACE + 0.1, False)[0] == 1 | 2 << 1
+    for slot in range(3, 10):
+        finger(slot, start)
+    assert screen.frame(20.0, False)[-1] == SCREEN_FINGERS, "extra fingers are left out"
+
+    pen = Pen()
+    def draw(*events):
+        for kind, code, value in events:
+            pen.event(kind, code, value)
+        return pen.report()
+    assert draw((e.EV_KEY, e.BTN_TOOL_PEN, 1), (e.EV_ABS, e.ABS_X, 258), (e.EV_ABS, e.ABS_Y, 3)) == (
+        bytes([0x10, 2, 1, 3, 0]) + bytes(6)), "hover"
+    assert draw((e.EV_KEY, e.BTN_TOUCH, 1), (e.EV_ABS, e.ABS_PRESSURE, 4095), (e.EV_ABS, e.ABS_TILT_X, -2),
+                (e.EV_KEY, e.BTN_STYLUS, 1)) == bytes([0x13, 2, 1, 3, 0, 0xFF, 0x0F, 0xFE, 0xFF, 0, 0])
+    assert pen.near
+    assert draw((e.EV_KEY, e.BTN_TOOL_PEN, 0), (e.EV_KEY, e.BTN_STYLUS, 0), (e.EV_KEY, e.BTN_TOUCH, 0))[0] == 0
+    assert not pen.near
+    assert draw((e.EV_KEY, e.BTN_TOOL_RUBBER, 1))[0] == 0x18, "eraser hovers"
+    assert draw((e.EV_KEY, e.BTN_TOUCH, 1))[0] == 0x1C, "eraser touches"
     print("self-test passed")
 
 

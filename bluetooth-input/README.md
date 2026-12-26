@@ -1,7 +1,8 @@
 # bluetooth-input
 
-Turns the Framework Laptop 12 into a Bluetooth keyboard and touchpad for another device. The other
-device needs no app. It also works while the laptop is folded.
+Turns the Framework Laptop 12 into a Bluetooth keyboard and touchpad for another device, and also into
+a pen tablet and touchscreen if you want. The other device needs no app. It also works while the laptop
+is folded.
 
 ## Use
 
@@ -17,11 +18,21 @@ Your user must be in the `input` group. The screen control needs Hyprland. Then:
    the laptop is folded and to speed up the Bluetooth link.
 2. On the other device, open the Bluetooth settings and select the name of this laptop.
 3. The first time, type the 6-digit code from the other device into the terminal.
-4. Press Enter to start. The laptop screen turns off, and the laptop does not suspend.
+4. Press Enter to start. Type `t` first to also send the pen and the touchscreen. The laptop screen turns off, and the laptop does not suspend.
 5. Press both Ctrl keys to stop. This also disconnects the other device.
 
 If the other device paired with an older version of the script and something is missing, forget the
 laptop there and pair again.
+
+## Pen and touchscreen
+
+- The pen sends its position, pressure, tilt, buttons, and eraser.
+- Up to 5 fingers go to the other device as real touches, so its own touch gestures apply.
+- The whole laptop screen maps to the whole screen of the other device. If the shapes differ, drawings
+  look stretched. With more than one monitor, choose the monitor for the pen on the other device.
+- Palms are left out, and so are all fingers while the pen is near and for half a second after.
+
+## Settings
 
 The device names and speeds are constants at the top of the script. `./bluetooth_input.py --self-test`
 checks the logic without Bluetooth.
