@@ -16,6 +16,7 @@ import termios
 from types import SimpleNamespace
 
 import dbus
+import dbus.lowlevel
 import dbus.mainloop.glib
 import dbus.service
 import evdev
@@ -195,16 +196,19 @@ class Node(dbus.service.Object):
 
 class Characteristic(Node):
     host = None  # path of the device that uses the keyboard
+    receiver = "org.bluez"
 
     def __init__(self, bus, service, name, uuid, flags, value=b"",
                  on_notify=lambda on: None, on_write=lambda value: None):
         props = {"Service": service.path, "UUID": uuid16(uuid), "Flags": strings(flags)}
         super().__init__(bus, f"{service.path}/{name}", CHRC, props)
         self.value, self.on_notify, self.on_write = value, on_notify, on_write
+        self.paired_only = READ in flags
 
     @dbus.service.method(CHRC, in_signature="a{sv}", out_signature="ay")
     def ReadValue(self, options):
-        Characteristic.host = options.get("device", self.host)
+        if self.paired_only:
+            Characteristic.host = options.get("device", self.host)
         return dbus.Array(self.value[int(options.get("offset", 0)):], signature="y")
 
     @dbus.service.method(CHRC, in_signature="aya{sv}")
@@ -220,13 +224,13 @@ class Characteristic(Node):
     def StopNotify(self):
         self.on_notify(False)
 
-    @dbus.service.signal(PROPS, signature="sa{sv}as")
-    def PropertiesChanged(self, iface, changed, invalidated):
-        pass
-
     def notify(self, value: bytes) -> None:
         self.value = value
-        self.PropertiesChanged(CHRC, {"Value": dbus.Array(value, signature="y")}, [])
+        # Addressed to BlueZ only: any program can read a broadcast, and this one carries keystrokes.
+        message = dbus.lowlevel.SignalMessage(self.path, PROPS, "PropertiesChanged")
+        message.append(CHRC, {"Value": dbus.Array(value, signature="y")}, [], signature="sa{sv}as")
+        message.set_destination(self.receiver)
+        self.connection.send_message(message)
 
 
 class ReportReference(Node):
@@ -297,7 +301,8 @@ class Agent(dbus.service.Object):
 
     @dbus.service.method(AGENT, in_signature="os")
     def AuthorizeService(self, device, uuid):
-        pass
+        if uuid.lower() not in (uuid16("1812"), uuid16("180f")):
+            raise dbus.DBusException("not offered here", name="org.bluez.Error.Rejected")
 
     @dbus.service.method(AGENT)
     def Cancel(self):
@@ -456,11 +461,14 @@ class Bridge:
         elif self.confirmed and self.confirmed == Characteristic.host:
             self.start()
         else:
-            self.confirm(self.accept)
+            host = Characteristic.host
+            self.confirm(lambda answer: self.accept(host, answer))
 
-    def accept(self, answer: str) -> None:
-        if self.connected:
-            self.confirmed, self.tablet = Characteristic.host, answer.strip().lower() == "t"
+    def accept(self, host: str | None, answer: str) -> None:
+        if self.connected and host != Characteristic.host:
+            self.set_connected(True)
+        elif self.connected:
+            self.confirmed, self.tablet = host, answer.strip().lower() == "t"
             self.start()
 
     def start(self) -> None:
@@ -817,8 +825,11 @@ def self_test() -> None:
     assert pad.frame(0.004, False) is None
     touch((e.ABS_MT_TRACKING_ID, 9))
     assert pad.frame(0.005, False)[:5] == bytes([3, 2, 1, 3, 0]), "the kernel omits an unchanged position"
+    Characteristic.host = "/c"
     accepts.pop()("\n")
-    assert bridge.wanted and not bridge.tablet
+    assert not bridge.wanted and len(accepts) == 1, "the answer was for the host that was named"
+    accepts.pop()("\n")
+    assert bridge.wanted and not bridge.tablet and bridge.confirmed == "/c"
 
     assert len(TABLET_MAP) <= 512
     screen = Touchscreen(0)
