@@ -1,0 +1,38 @@
+# bluetooth-input
+
+Turns the Framework Laptop 12 into a Bluetooth keyboard and touchpad for another device. The other
+device needs no app. It also works while the laptop is folded.
+
+## Use
+
+On Arch, install the packages:
+
+```
+sudo pacman -S --needed bluez python-dbus python-gobject python-evdev framework-system
+```
+
+Your user must be in the `input` group. The screen control needs Hyprland. Then:
+
+1. Run `./bluetooth_input.py` in a terminal. It asks for your password, to keep the keyboard on when
+   the laptop is folded and to speed up the Bluetooth link.
+2. On the other device, open the Bluetooth settings and select the name of this laptop.
+3. The first time, type the 6-digit code from the other device into the terminal.
+4. Press Enter to start. The laptop screen turns off, and the laptop does not suspend.
+5. Press both Ctrl keys to stop. This also disconnects the other device.
+
+If the other device paired with an older version of the script and something is missing, forget the
+laptop there and pair again.
+
+The device names and speeds are constants at the top of the script. `./bluetooth_input.py --self-test`
+checks the logic without Bluetooth.
+
+## Start it with a double-click
+
+kitty opens `.py` files in the editor. To run this one instead, add this to
+`~/.config/kitty/launch-actions.conf`, and open the file with kitty in your file manager:
+
+```
+protocol file
+file bluetooth_input.py
+action launch --hold --type=os-window kitten __shebang__ confirm-always $FILE_PATH python3
+```
